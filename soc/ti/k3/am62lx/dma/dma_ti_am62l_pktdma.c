@@ -22,14 +22,25 @@
 LOG_MODULE_REGISTER(dma_ti_am62l_pktdma, CONFIG_DMA_LOG_LEVEL);
 
 /* Channel realtime (chanrt) register region */
-#define PKTDMA_CHANRT_CTL               0x0U
-#define PKTDMA_CHANRT_CTL_EN            BIT(31)
-#define PKTDMA_CHANRT_CTL_TDOWN         BIT(30)
-#define PKTDMA_CHANRT_CTL_AUTOPAIR      BIT(23)
-#define PKTDMA_CHANRT_CTL_PAIR_TIMEOUT  BIT(17)
-#define PKTDMA_CHANRT_CTL_PAIR_COMPLETE BIT(16)
-#define PKTDMA_CHANRT_TCFG              0x04U
-#define PKTDMA_CHANRT_TCQ               0x18U
+#define PKTDMA_CHANRT_CTL                 0x0U
+#define PKTDMA_CHANRT_CTL_EN              BIT(31)
+#define PKTDMA_CHANRT_CTL_TDOWN           BIT(30)
+#define PKTDMA_CHANRT_CTL_FTDOWN          BIT(28)
+#define PKTDMA_CHANRT_CTL_AUTOPAIR        BIT(23)
+#define PKTDMA_CHANRT_CTL_PAIR_TDOWN_FAIL BIT(18)
+#define PKTDMA_CHANRT_CTL_PAIR_TIMEOUT    BIT(17)
+#define PKTDMA_CHANRT_CTL_PAIR_COMPLETE   BIT(16)
+#define PKTDMA_CHANRT_CTL_ERROR           BIT(0)
+/* Sticky pairing status bits, cleared by writing 1 (R/W1TC) */
+#define PKTDMA_CHANRT_CTL_PAIR_STATUS                                                              \
+	(PKTDMA_CHANRT_CTL_PAIR_TDOWN_FAIL | PKTDMA_CHANRT_CTL_PAIR_TIMEOUT)
+/* Any of these bits set means the channel is not in its reset state */
+#define PKTDMA_CHANRT_CTL_NOT_IDLE                                                                 \
+	(PKTDMA_CHANRT_CTL_EN | PKTDMA_CHANRT_CTL_TDOWN | PKTDMA_CHANRT_CTL_FTDOWN |               \
+	 PKTDMA_CHANRT_CTL_AUTOPAIR | PKTDMA_CHANRT_CTL_PAIR_STATUS |                              \
+	 PKTDMA_CHANRT_CTL_PAIR_COMPLETE | PKTDMA_CHANRT_CTL_ERROR)
+#define PKTDMA_CHANRT_TCFG 0x04U
+#define PKTDMA_CHANRT_TCQ  0x18U
 
 /* Bits 16 to 19 of CHANRT TCFG register correspond to Channel Type */
 #define PKTDMA_CHAN_TYPE_MASK   GENMASK(19, 16)
@@ -40,8 +51,14 @@ LOG_MODULE_REGISTER(dma_ti_am62l_pktdma, CONFIG_DMA_LOG_LEVEL);
 #define PKTDMA_CHANRT_STEP 0x1000U
 
 /* Ring realtime (ringrt) register region */
-#define RINGACC_RING_RT_DB  0x10U
-#define RINGACC_RING_RT_OCC 0x18U
+#define RINGACC_RING_RT_DB             0x10U
+#define RINGACC_RING_RT_OCC            0x18U
+#define RINGACC_RING_RT_OCC_MASK       GENMASK(16, 0)
+/* Reverse ring only: OCC bit 31 is TDOWN_COMPLETE, DB bit 31 is TDOWN_ACK */
+#define RINGACC_RING_RT_TDOWN_COMPLETE BIT(31)
+#define RINGACC_RING_RT_DB_TDOWN_ACK   BIT(31)
+/* Doorbell ENTRY_CNT is a signed 8-bit value, so one write moves at most 128 */
+#define RINGACC_RING_RT_DB_MAX_DEC     128U
 
 /* Step size for successive ring-pair realtime register sets (forward + reverse) */
 #define RINGACC_RING_RT_STEP 0x2000U
@@ -106,6 +123,10 @@ LOG_MODULE_REGISTER(dma_ti_am62l_pktdma, CONFIG_DMA_LOG_LEVEL);
 #define PKTDMA_CHANRT_TDOWN_RETRIES 5U
 /* Busy wait duration before rechecking if channel teardown has completed */
 #define PKTDMA_TDOWN_BUSY_WAIT_US   100U
+
+/* Bounded wait used when recovering a channel left active by a previous user */
+#define PKTDMA_RECOVER_RETRIES 1000U
+#define PKTDMA_RECOVER_POLL_US 10U
 
 /* MMIO Helpers */
 #define DEV_CFG(dev)  ((const struct pktdma_config *)(dev)->config)
@@ -228,6 +249,175 @@ static void pktdma_chan_isr(const void *arg)
 }
 
 /**
+ * @brief Poll CHANRT_CTL until all bits in @p mask read as zero.
+ *
+ * @retval true if the bits cleared within the recovery budget (10 ms)
+ */
+static bool pktdma_ctl_wait_clear(uintptr_t chanrt, uint32_t mask)
+{
+	for (uint32_t i = 0U; i < PKTDMA_RECOVER_RETRIES; i++) {
+		if ((sys_read32(chanrt + PKTDMA_CHANRT_CTL) & mask) == 0U) {
+			return true;
+		}
+		k_busy_wait(PKTDMA_RECOVER_POLL_US);
+	}
+
+	return (sys_read32(chanrt + PKTDMA_CHANRT_CTL) & mask) == 0U;
+}
+
+/**
+ * @brief Empty a ring by writing negative counts to its doorbell.
+ */
+static void pktdma_ring_drain(uintptr_t ring_rt)
+{
+	uint32_t occ = sys_read32(ring_rt + RINGACC_RING_RT_OCC) & RINGACC_RING_RT_OCC_MASK;
+
+	/* A ring holds at most 64K entries: 512 doorbell writes */
+	for (uint32_t i = 0U; occ > 0U && i < 1024U; i++) {
+		uint32_t n = MIN(occ, RINGACC_RING_RT_DB_MAX_DEC);
+
+		sys_write32((uint32_t)(-(int32_t)n) & 0xFFU, ring_rt + RINGACC_RING_RT_DB);
+		occ = sys_read32(ring_rt + RINGACC_RING_RT_OCC) & RINGACC_RING_RT_OCC_MASK;
+	}
+}
+
+/**
+ * @brief Bring a channel left active by a previous user back to reset state.
+ *
+ * A previous owner of the PKTDMA (typically U-Boot after a network command)
+ * can leave a channel enabled, paired with its PSI-L peer, with the sticky
+ * pairing status bits set or with entries on its rings.
+ *
+ * The state U-Boot leaves on the CPSW TX channel is CTL = PAIR_TDOWN_FAIL |
+ * PAIR_COMPLETE with ENABLE clear: the autopair teardown failed (most likely
+ * because its stop path disables the CPSW host port before it tears the
+ * channel down) and the CPSW endpoint stays paired. Writing 0 to CTL in that state only
+ * clears the local PAIR_COMPLETE bit (R/W0TC); the endpoint still believes it
+ * is paired and the next AUTOPAIR request ends in PAIR_TIMEOUT ("endpoint
+ * enabled by another DMA"). See the AM62L TRM (SPRUJB4A) 14.6.4.2.47
+ * CHANRT_CTL.
+ *
+ * So PAIR_COMPLETE is never written as 0 before the hardware reports a
+ * finished teardown. The caller must make sure the peer can answer (for CPSW:
+ * host port enabled). Writes to CHANRT_CTL are built explicitly:
+ * PAIR_COMPLETE and ERROR are R/W0TC (writing 1 keeps them), the pairing
+ * status bits are R/W1TC.
+ *
+ * A channel already in reset state (fresh boot) is only written with 0, as
+ * before. Otherwise:
+ *  1. Paired with stale status bits: clear them while keeping PAIR_COMPLETE,
+ *     which per the TRM retries the autopair teardown.
+ *  2. Still enabled or paired: request a teardown (ENABLE + TEARDOWN, keeping
+ *     PAIR_COMPLETE) and wait for the hardware to clear ENABLE without
+ *     PAIR_TDOWN_FAIL; else repeat with FORCED_TEARDOWN. If that fails too,
+ *     give up and leave CTL as it is.
+ *  3. Write CHANRT_CTL with only the W1TC status bits set: this disables the
+ *     channel and clears every status bit.
+ *  4. Acknowledge a reverse ring teardown completion and empty both rings.
+ *
+ * Every stage logs CTL so a board log shows which one took effect.
+ *
+ * @retval 0 on success, -ETIMEDOUT or -EIO if the channel cannot be reset
+ */
+static int pktdma_chan_recover(uint32_t chan_id, uintptr_t chanrt, uintptr_t ring_rt)
+{
+	uintptr_t rev_rt = ring_rt + RINGACC_REVERSE_OFS;
+	uint32_t ctl_in = sys_read32(chanrt + PKTDMA_CHANRT_CTL);
+	uint32_t focc = sys_read32(ring_rt + RINGACC_RING_RT_OCC);
+	uint32_t rocc = sys_read32(rev_rt + RINGACC_RING_RT_OCC);
+	uint32_t ctl;
+
+	if ((ctl_in & PKTDMA_CHANRT_CTL_NOT_IDLE) == 0U &&
+	    (focc & RINGACC_RING_RT_OCC_MASK) == 0U && rocc == 0U) {
+		/* Reset state: same single write as before */
+		sys_write32(0U, chanrt + PKTDMA_CHANRT_CTL);
+		return 0;
+	}
+
+	LOG_WRN("PKTDMA: chan %u not idle: ctl 0x%08x focc 0x%08x rocc 0x%08x", chan_id, ctl_in,
+		focc, rocc);
+	ctl = ctl_in;
+
+	/* 1. Paired with stale status: clear it, which retries the unpairing */
+	if ((ctl & PKTDMA_CHANRT_CTL_PAIR_COMPLETE) != 0U &&
+	    (ctl & PKTDMA_CHANRT_CTL_PAIR_STATUS) != 0U) {
+		sys_write32((ctl & (PKTDMA_CHANRT_CTL_EN | PKTDMA_CHANRT_CTL_AUTOPAIR)) |
+				    PKTDMA_CHANRT_CTL_PAIR_COMPLETE | PKTDMA_CHANRT_CTL_PAIR_STATUS,
+			    chanrt + PKTDMA_CHANRT_CTL);
+		(void)pktdma_ctl_wait_clear(chanrt, PKTDMA_CHANRT_CTL_PAIR_COMPLETE);
+		ctl = sys_read32(chanrt + PKTDMA_CHANRT_CTL);
+		LOG_WRN("PKTDMA: chan %u status clear: ctl 0x%08x", chan_id, ctl);
+	}
+
+	/* 2. Teardown of an enabled or still paired channel, forced as a last resort */
+	if ((ctl & (PKTDMA_CHANRT_CTL_EN | PKTDMA_CHANRT_CTL_PAIR_COMPLETE)) != 0U) {
+		static const uint32_t tdown[] = {
+			PKTDMA_CHANRT_CTL_TDOWN,
+			PKTDMA_CHANRT_CTL_TDOWN | PKTDMA_CHANRT_CTL_FTDOWN,
+		};
+		bool done = false;
+
+		for (size_t i = 0; i < ARRAY_SIZE(tdown) && !done; i++) {
+			bool en_clear;
+
+			/* Clear old status bits so a new PAIR_TDOWN_FAIL is visible */
+			sys_write32(PKTDMA_CHANRT_CTL_EN | tdown[i] |
+					    (ctl & (PKTDMA_CHANRT_CTL_AUTOPAIR |
+						    PKTDMA_CHANRT_CTL_PAIR_COMPLETE)) |
+					    PKTDMA_CHANRT_CTL_PAIR_STATUS,
+				    chanrt + PKTDMA_CHANRT_CTL);
+			en_clear = pktdma_ctl_wait_clear(chanrt, PKTDMA_CHANRT_CTL_EN);
+			ctl = sys_read32(chanrt + PKTDMA_CHANRT_CTL);
+			if (en_clear && (ctl & PKTDMA_CHANRT_CTL_PAIR_COMPLETE) != 0U) {
+				/* Give the unpairing time to finish or fail */
+				for (uint32_t j = 0U; j < PKTDMA_RECOVER_RETRIES; j++) {
+					if ((ctl & PKTDMA_CHANRT_CTL_PAIR_COMPLETE) == 0U ||
+					    (ctl & PKTDMA_CHANRT_CTL_PAIR_TDOWN_FAIL) != 0U) {
+						break;
+					}
+					k_busy_wait(PKTDMA_RECOVER_POLL_US);
+					ctl = sys_read32(chanrt + PKTDMA_CHANRT_CTL);
+				}
+			}
+			done = en_clear && (ctl & PKTDMA_CHANRT_CTL_PAIR_TDOWN_FAIL) == 0U;
+			LOG_WRN("PKTDMA: chan %u %s: ctl 0x%08x (%s)", chan_id,
+				i == 0U ? "teardown" : "forced teardown", ctl,
+				done ? "ok" : "failed");
+		}
+
+		if (!done) {
+			LOG_ERR("PKTDMA: chan %u peer still paired, not resetting "
+				"(ctl in=0x%08x now=0x%08x)",
+				chan_id, ctl_in, ctl);
+			return -ETIMEDOUT;
+		}
+	}
+
+	/* 3. Disable and clear every status bit */
+	sys_write32(PKTDMA_CHANRT_CTL_PAIR_STATUS, chanrt + PKTDMA_CHANRT_CTL);
+	ctl = sys_read32(chanrt + PKTDMA_CHANRT_CTL);
+
+	/* 4. Ack a pending teardown completion, then empty both rings */
+	if ((sys_read32(rev_rt + RINGACC_RING_RT_OCC) & RINGACC_RING_RT_TDOWN_COMPLETE) != 0U) {
+		sys_write32(RINGACC_RING_RT_DB_TDOWN_ACK, rev_rt + RINGACC_RING_RT_DB);
+	}
+	pktdma_ring_drain(ring_rt);
+	pktdma_ring_drain(rev_rt);
+
+	LOG_WRN("PKTDMA: chan %u reset from non-idle state: ctl 0x%08x -> 0x%08x, "
+		"focc 0x%08x -> 0x%08x, rocc 0x%08x -> 0x%08x",
+		chan_id, ctl_in, ctl, focc, sys_read32(ring_rt + RINGACC_RING_RT_OCC), rocc,
+		sys_read32(rev_rt + RINGACC_RING_RT_OCC));
+
+	if ((ctl & PKTDMA_CHANRT_CTL_NOT_IDLE) != 0U) {
+		LOG_ERR("PKTDMA: chan %u CTL not idle after reset (ctl=0x%08x)", chan_id, ctl);
+		return -EIO;
+	}
+
+	return 0;
+}
+
+/**
  * @brief Configure a PKTDMA channel via the standard dma_config() API.
  *
  * @param dev     PKTDMA device
@@ -246,6 +436,7 @@ static int pktdma_cfg(const struct device *dev, uint32_t chan_id, struct dma_con
 	unsigned int irq = 0U;
 	uint32_t tcfg;
 	bool is_rx;
+	int ret;
 
 	if (chan_id >= PKTDMA_MAX_CHANS) {
 		LOG_ERR("chan_id %u out of range (max %u)", chan_id, PKTDMA_MAX_CHANS - 1U);
@@ -265,8 +456,11 @@ static int pktdma_cfg(const struct device *dev, uint32_t chan_id, struct dma_con
 	fwd_rt = DEVICE_MMIO_NAMED_GET(dev, ringrt) + (uintptr_t)chan_id * RINGACC_RING_RT_STEP;
 	chanrt = DEVICE_MMIO_NAMED_GET(dev, chanrt) + (uintptr_t)chan_id * PKTDMA_CHANRT_STEP;
 
-	/* Reset channel */
-	sys_write32(0U, chanrt + PKTDMA_CHANRT_CTL);
+	/* Reset channel, tearing down state left by a previous user */
+	ret = pktdma_chan_recover(chan_id, chanrt, fwd_rt);
+	if (ret < 0) {
+		return ret;
+	}
 
 	/* Configure forward ring */
 	sys_write32((uint32_t)(pcfg->fwd_ring_mem & RINGACC_CFG_BA_LO_ADDR_MASK),
